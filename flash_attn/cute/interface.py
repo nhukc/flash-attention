@@ -591,6 +591,7 @@ def _flash_attn_bwd(
     mask_mod: Optional[Callable] = None,
     aux_tensors: Optional[list[torch.Tensor]] = None,
     block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
+    grad_logsumexp: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     compute_capability = _get_device_capability()
     assert compute_capability in [9, 10, 11], "Unsupported compute capability. Supported: 9.x, 10.x, 11.x"
@@ -840,6 +841,7 @@ def _flash_attn_bwd(
         num_threads,
         cu_seqlens_q is None,
         seqused_q is None,
+        grad_logsumexp is not None,
     )
     if compile_key_pre not in _flash_attn_bwd.compile_cache_pre:
         o_tensor, do_tensor = [to_cute_tensor(t) for t in (out, dout)]
@@ -851,6 +853,7 @@ def _flash_attn_bwd(
             to_cute_tensor(t, assumed_align=4) if t is not None else None
             for t in (cu_seqlens_q, seqused_q)
         ]
+        grad_lse_tensor = to_cute_tensor(grad_logsumexp) if grad_logsumexp is not None else None
         arch = compute_capability * 10
         fa_bwd_pre = FlashAttentionBackwardPreprocess(
             dtype,
@@ -870,6 +873,7 @@ def _flash_attn_bwd(
             dq_accum_tensor,
             cu_seqlens_q_tensor,
             seqused_q_tensor,
+            grad_lse_tensor,
             current_stream,
             options="--enable-tvm-ffi",
         )
@@ -882,6 +886,7 @@ def _flash_attn_bwd(
         dq_accum,
         cu_seqlens_q,
         seqused_q,
+        grad_logsumexp,
         current_stream,
     )
 

@@ -120,6 +120,7 @@ class FlashAttentionBackwardPreprocess:
         mdQaccum: Optional[cute.Tensor],
         mCuSeqlensQ: Optional[cute.Tensor],
         mSeqUsedQ: Optional[cute.Tensor],
+        mGradLSE: Optional[cute.Tensor],
         stream: cuda.CUstream,
     ):
         # Get the data type and check if it is fp16 or bf16
@@ -178,6 +179,7 @@ class FlashAttentionBackwardPreprocess:
             mdQaccum,
             mCuSeqlensQ,
             mSeqUsedQ,
+            mGradLSE,
             self.gmem_tiled_copy_O,
             self.gmem_tiled_copy_dQaccum,
             tile_sched_params,
@@ -199,6 +201,7 @@ class FlashAttentionBackwardPreprocess:
         mdQaccum: Optional[cute.Tensor],
         mCuSeqlensQ: Optional[cute.Tensor],
         mSeqUsedQ: Optional[cute.Tensor],
+        mGradLSE: Optional[cute.Tensor],
         gmem_tiled_copy_O: cute.TiledCopy,
         gmem_tiled_copy_dQaccum: cute.TiledCopy,
         tile_sched_params: ParamsBase,
@@ -310,13 +313,28 @@ class FlashAttentionBackwardPreprocess:
             dP_sum = cute.make_fragment(cute.size(tOrO, mode=[1]), Float32)
             dP_sum.store(dpsum)
 
+            # Load grad_logsumexp for dLSE correction
+            if cutlass.const_expr(mGradLSE is not None):
+                if cutlass.const_expr(not seqlen.has_cu_seqlens_q):
+                    mGradLSE_cur = mGradLSE[batch_idx, head_idx, None]
+                else:
+                    mGradLSE_cur = cute.domain_offset((seqlen.offset_q,), mGradLSE[head_idx, None])
+                gGradLSE = cute.local_tile(mGradLSE_cur, (self.m_block_size,), (m_block,))
+
             # Write dPsum from rmem -> gmem
             gdPsum = cute.local_tile(mdPsum_cur, (self.m_block_size,), (m_block,))
             # Only the thread corresponding to column 0 writes out the dPsum to gmem
+            RCP_LN2 = 1.0 / math.log(2)
             if tOcO[0, 0, 0][1] == 0:
                 for m in cutlass.range(cute.size(dP_sum), unroll_full=True):
                     row = tOcO[0, m, 0][0]
-                    gdPsum[row] = dP_sum[m] if row < seqlen_q - m_block * self.m_block_size else 0.0
+                    if row < seqlen_q - m_block * self.m_block_size:
+                        dp = dP_sum[m]
+                        if cutlass.const_expr(mGradLSE is not None):
+                            dp = dp - gGradLSE[row] * RCP_LN2
+                        gdPsum[row] = dp
+                    else:
+                        gdPsum[row] = 0.0
 
             # Clear dQaccum
             if cutlass.const_expr(mdQaccum is not None):
